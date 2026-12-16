@@ -1,5 +1,5 @@
 import React from 'react';
-import { Lock, MapPin, MessageCircle, Phone } from 'lucide-react';
+import { MapPin, MessageCircle, Phone } from 'lucide-react';
 import type { SiteSettings } from '../types';
 import { buildWhatsAppUrl } from '../utils/format';
 import { BrandMark } from './BrandMark';
@@ -123,14 +123,6 @@ export const Footer: React.FC<FooterProps> = ({
             © {new Date().getFullYear()} {settings.companyName} · {settings.location}. Tous droits
             réservés.
           </p>
-          <button
-            type="button"
-            onClick={() => onNavigate('admin')}
-            className="inline-flex items-center gap-1.5 text-slate-400 hover:text-[#DFBD76] transition-colors cursor-pointer"
-          >
-            <Lock className="w-3.5 h-3.5" />
-            <span>Administration</span>
-          </button>
         </div>
       </div>
     </footer>
