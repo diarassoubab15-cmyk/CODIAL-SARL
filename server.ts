@@ -63,7 +63,12 @@ function sanitizeText(val: unknown, maxLen = 500): string {
 function signSessionToken(): { token: string; expiresAt: number } {
   const expiresAt = Date.now() + TOKEN_TTL_MS;
   const payload = Buffer.from(
-    JSON.stringify({ role: 'admin', exp: expiresAt, nonce: crypto.randomBytes(8).toString('hex') })
+    JSON.stringify({
+      role: 'admin',
+      exp: expiresAt,
+      ver: credentialVersion(),
+      nonce: crypto.randomBytes(8).toString('hex'),
+    })
   ).toString('base64url');
   const sig = crypto
     .createHmac('sha256', SESSION_SECRET)
@@ -90,8 +95,15 @@ function verifySessionToken(token: string): boolean {
     const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
       role?: string;
       exp?: number;
+      ver?: string;
     };
-    return decoded.role === 'admin' && typeof decoded.exp === 'number' && decoded.exp > Date.now();
+    // Un changement de mot de passe déconnecte toutes les anciennes sessions.
+    return (
+      decoded.role === 'admin' &&
+      typeof decoded.exp === 'number' &&
+      decoded.exp > Date.now() &&
+      decoded.ver === credentialVersion()
+    );
   } catch {
     return false;
   }
@@ -115,6 +127,74 @@ function timingSafePasswordMatch(input: string, expected: string): boolean {
   const a = crypto.createHash('sha256').update(input).digest();
   const b = crypto.createHash('sha256').update(expected).digest();
   return crypto.timingSafeEqual(a, b);
+}
+
+// ---- Mot de passe administrateur ----
+// Règle : le mot de passe changé depuis le tableau de bord (stocké haché dans la base) est
+// celui qui compte. ADMIN_PASSWORD sert au premier accès, et de secours : si on remplace
+// ADMIN_PASSWORD par une NOUVELLE valeur, c'est elle qui reprend la main (mot de passe oublié).
+type StoredCredential = { password_hash: string; salt: string; updated_at: string; env_fingerprint: string };
+
+function scryptHex(password: string, salt: string): string {
+  return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+function getEnvPassword(): string {
+  return (process.env.ADMIN_PASSWORD ?? '').trim();
+}
+
+function getStoredCredential(): StoredCredential | undefined {
+  return db
+    .prepare('SELECT password_hash, salt, updated_at, env_fingerprint FROM admin_credentials WHERE id = 1')
+    .get() as StoredCredential | undefined;
+}
+
+/** Empreinte de ADMIN_PASSWORD au moment où le mot de passe de la base a été enregistré. */
+function envFingerprint(envPassword: string, salt: string): string {
+  return envPassword ? scryptHex(`env:${envPassword}`, salt) : '';
+}
+
+/** Quel mot de passe est en vigueur : 'db', 'env' ou 'none'. */
+function activeCredentialSource(): 'db' | 'env' | 'none' {
+  const env = getEnvPassword();
+  const stored = getStoredCredential();
+  if (stored) {
+    const envChanged = env.length > 0 && envFingerprint(env, stored.salt) !== stored.env_fingerprint;
+    return envChanged ? 'env' : 'db';
+  }
+  return env ? 'env' : 'none';
+}
+
+function credentialVersion(): string {
+  const source = activeCredentialSource();
+  if (source === 'db') return `db:${getStoredCredential()?.updated_at ?? ''}`;
+  if (source === 'env') {
+    return `env:${crypto.createHmac('sha256', SESSION_SECRET).update(getEnvPassword()).digest('hex').slice(0, 16)}`;
+  }
+  return 'none';
+}
+
+function checkAdminPassword(input: string): boolean {
+  const source = activeCredentialSource();
+  if (source === 'env') return timingSafePasswordMatch(input, getEnvPassword());
+  if (source === 'db') {
+    const stored = getStoredCredential()!;
+    const derived = Buffer.from(scryptHex(input, stored.salt), 'hex');
+    const expected = Buffer.from(stored.password_hash, 'hex');
+    return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+  }
+  return false;
+}
+
+function saveAdminPassword(newPassword: string): void {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO admin_credentials (id, password_hash, salt, updated_at, env_fingerprint)
+     VALUES (1, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET password_hash = excluded.password_hash, salt = excluded.salt,
+       updated_at = excluded.updated_at, env_fingerprint = excluded.env_fingerprint`
+  ).run(scryptHex(newPassword, salt), salt, now, envFingerprint(getEnvPassword(), salt));
 }
 
 // Limite les essais de mot de passe : 5 échecs par adresse IP toutes les 15 minutes.
@@ -326,13 +406,10 @@ async function startServer() {
 
   // Admin Auth Routes
   app.get('/api/admin/auth-status', (_req, res) => {
-    const envPassword = (process.env.ADMIN_PASSWORD ?? '').trim();
-    const row = db
-      .prepare('SELECT id FROM admin_credentials WHERE id = 1')
-      .get() as { id: number } | undefined;
+    const source = activeCredentialSource();
     res.json({
-      configuredViaEnv: envPassword.length > 0,
-      hasClaimedPassword: Boolean(row),
+      configuredViaEnv: source === 'env',
+      hasClaimedPassword: source === 'db',
     });
   });
 
@@ -363,36 +440,51 @@ async function startServer() {
       return;
     }
 
-    const envPassword = (process.env.ADMIN_PASSWORD ?? '').trim();
-    if (envPassword.length > 0) {
-      if (!timingSafePasswordMatch(password, envPassword)) {
-        recordLoginFailure(ip);
-        res.status(401).json({ error: 'Mot de passe incorrect.' });
-        return;
-      }
-      res.json(signSessionToken());
-      return;
-    }
-
-    const row = db
-      .prepare('SELECT password_hash, salt FROM admin_credentials WHERE id = 1')
-      .get() as { password_hash: string; salt: string } | undefined;
-
-    if (!row) {
+    if (activeCredentialSource() === 'none') {
       res.status(403).json({
         error: 'Aucun mot de passe administrateur configuré. Définissez ADMIN_PASSWORD sur le serveur.',
       });
       return;
     }
-
-    const derived = crypto.scryptSync(password, row.salt, 64);
-    const stored = Buffer.from(row.password_hash, 'hex');
-    if (derived.length !== stored.length || !crypto.timingSafeEqual(derived, stored)) {
+    if (!checkAdminPassword(password)) {
       recordLoginFailure(ip);
       res.status(401).json({ error: 'Mot de passe incorrect.' });
       return;
     }
+    loginFailures.delete(ip);
+    res.json(signSessionToken());
+  });
 
+  // Changer le mot de passe depuis le tableau de bord (session admin + mot de passe actuel).
+  app.post('/api/admin/password', requireAdmin, (req, res) => {
+    const ip = req.ip ?? 'inconnu';
+    const waitMs = loginBlockedFor(ip);
+    if (waitMs > 0) {
+      res.status(429).json({
+        error: `Trop d’essais. Réessayez dans ${Math.ceil(waitMs / 60000)} minute(s).`,
+      });
+      return;
+    }
+    const body = req.body as Record<string, unknown>;
+    const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+    if (!checkAdminPassword(currentPassword)) {
+      recordLoginFailure(ip);
+      res.status(401).json({ error: 'Le mot de passe actuel est incorrect.' });
+      return;
+    }
+    if (newPassword.length < 10 || newPassword.length > 128) {
+      res.status(400).json({
+        error: 'Le nouveau mot de passe doit contenir entre 10 et 128 caractères.',
+      });
+      return;
+    }
+    if (newPassword === currentPassword) {
+      res.status(400).json({ error: 'Le nouveau mot de passe doit être différent de l’actuel.' });
+      return;
+    }
+    saveAdminPassword(newPassword);
+    // Les autres sessions sont déconnectées ; on renvoie une nouvelle session pour celle-ci.
     res.json(signSessionToken());
   });
 
