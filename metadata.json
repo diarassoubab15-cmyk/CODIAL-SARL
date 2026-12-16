@@ -1,0 +1,8 @@
+{
+  "name": "CODIAL SARL — Carreaux, Sanitaires & Portes à Bamako",
+  "description": "Site officiel de CODIAL SARL à Sotuba, Bamako, Mali. Découvrez nos carreaux, faïences, sanitaires, packs WC + lavabo et portes. Construire, Rénover, Embellir.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
