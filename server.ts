@@ -129,14 +129,30 @@ function timingSafePasswordMatch(input: string, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-// ---- Mot de passe administrateur ----
-// Règle : le mot de passe changé depuis le tableau de bord (stocké haché dans la base) est
-// celui qui compte. ADMIN_PASSWORD sert au premier accès, et de secours : si on remplace
-// ADMIN_PASSWORD par une NOUVELLE valeur, c'est elle qui reprend la main (mot de passe oublié).
-type StoredCredential = { password_hash: string; salt: string; updated_at: string; env_fingerprint: string };
+// ---- Identifiants administrateur (email + mot de passe) ----
+// Règle : les identifiants changés depuis le tableau de bord (stockés dans la base, mot de passe
+// haché) sont ceux qui comptent. ADMIN_EMAIL + ADMIN_PASSWORD servent au premier accès, et de
+// secours : si on leur donne de NOUVELLES valeurs, ce sont elles qui reprennent la main (oubli).
+type StoredCredential = {
+  email: string;
+  password_hash: string;
+  salt: string;
+  updated_at: string;
+  env_fingerprint: string;
+};
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function normalizeEmail(val: unknown): string {
+  return typeof val === 'string' ? val.trim().toLowerCase().slice(0, 120) : '';
+}
 
 function scryptHex(password: string, salt: string): string {
   return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+function getEnvEmail(): string {
+  return normalizeEmail(process.env.ADMIN_EMAIL ?? '');
 }
 
 function getEnvPassword(): string {
@@ -145,31 +161,46 @@ function getEnvPassword(): string {
 
 function getStoredCredential(): StoredCredential | undefined {
   return db
-    .prepare('SELECT password_hash, salt, updated_at, env_fingerprint FROM admin_credentials WHERE id = 1')
+    .prepare(
+      'SELECT email, password_hash, salt, updated_at, env_fingerprint FROM admin_credentials WHERE id = 1'
+    )
     .get() as StoredCredential | undefined;
 }
 
-/** Empreinte de ADMIN_PASSWORD au moment où le mot de passe de la base a été enregistré. */
-function envFingerprint(envPassword: string, salt: string): string {
-  return envPassword ? scryptHex(`env:${envPassword}`, salt) : '';
+/** Empreinte de ADMIN_EMAIL + ADMIN_PASSWORD au moment où les identifiants de la base ont été enregistrés. */
+function envFingerprint(salt: string): string {
+  const pw = getEnvPassword();
+  return pw ? scryptHex(`env:${getEnvEmail()}\n${pw}`, salt) : '';
 }
 
-/** Quel mot de passe est en vigueur : 'db', 'env' ou 'none'. */
+/** Quels identifiants sont en vigueur : 'db', 'env' ou 'none'. */
 function activeCredentialSource(): 'db' | 'env' | 'none' {
-  const env = getEnvPassword();
   const stored = getStoredCredential();
+  const envComplete = getEnvPassword().length > 0 && getEnvEmail().length > 0;
   if (stored) {
-    const envChanged = env.length > 0 && envFingerprint(env, stored.salt) !== stored.env_fingerprint;
+    const envChanged = envComplete && envFingerprint(stored.salt) !== stored.env_fingerprint;
     return envChanged ? 'env' : 'db';
   }
-  return env ? 'env' : 'none';
+  return envComplete ? 'env' : 'none';
+}
+
+/** Email administrateur en vigueur. Une base sans email (ancienne version) prend ADMIN_EMAIL. */
+function activeAdminEmail(): string {
+  const source = activeCredentialSource();
+  if (source === 'db') return getStoredCredential()?.email || getEnvEmail();
+  if (source === 'env') return getEnvEmail();
+  return '';
 }
 
 function credentialVersion(): string {
   const source = activeCredentialSource();
   if (source === 'db') return `db:${getStoredCredential()?.updated_at ?? ''}`;
   if (source === 'env') {
-    return `env:${crypto.createHmac('sha256', SESSION_SECRET).update(getEnvPassword()).digest('hex').slice(0, 16)}`;
+    return `env:${crypto
+      .createHmac('sha256', SESSION_SECRET)
+      .update(`${getEnvEmail()}\n${getEnvPassword()}`)
+      .digest('hex')
+      .slice(0, 16)}`;
   }
   return 'none';
 }
@@ -186,15 +217,23 @@ function checkAdminPassword(input: string): boolean {
   return false;
 }
 
-function saveAdminPassword(newPassword: string): void {
+function checkAdminLogin(email: string, password: string): boolean {
+  const expectedEmail = activeAdminEmail();
+  // On vérifie toujours le mot de passe, même si l'email est faux (même durée de réponse).
+  const passwordOk = checkAdminPassword(password);
+  const emailOk = expectedEmail.length > 0 && timingSafePasswordMatch(email, expectedEmail);
+  return passwordOk && emailOk;
+}
+
+function saveAdminCredentials(email: string, password: string): void {
   const salt = crypto.randomBytes(16).toString('hex');
   const now = new Date().toISOString();
   db.prepare(
-    `INSERT INTO admin_credentials (id, password_hash, salt, updated_at, env_fingerprint)
-     VALUES (1, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET password_hash = excluded.password_hash, salt = excluded.salt,
-       updated_at = excluded.updated_at, env_fingerprint = excluded.env_fingerprint`
-  ).run(scryptHex(newPassword, salt), salt, now, envFingerprint(getEnvPassword(), salt));
+    `INSERT INTO admin_credentials (id, email, password_hash, salt, updated_at, env_fingerprint)
+     VALUES (1, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET email = excluded.email, password_hash = excluded.password_hash,
+       salt = excluded.salt, updated_at = excluded.updated_at, env_fingerprint = excluded.env_fingerprint`
+  ).run(email, scryptHex(password, salt), salt, now, envFingerprint(salt));
 }
 
 // Limite les essais de mot de passe : 5 échecs par adresse IP toutes les 15 minutes.
@@ -407,86 +446,103 @@ async function startServer() {
   // Admin Auth Routes
   app.get('/api/admin/auth-status', (_req, res) => {
     const source = activeCredentialSource();
+    const ready = activeAdminEmail().length > 0;
     res.json({
-      configuredViaEnv: source === 'env',
-      hasClaimedPassword: source === 'db',
+      configuredViaEnv: ready && source === 'env',
+      hasClaimedPassword: ready && source === 'db',
     });
   });
 
-  // La création du mot de passe depuis le site est désactivée : sinon le premier visiteur
-  // de /admin pourrait devenir administrateur. Le mot de passe se règle avec ADMIN_PASSWORD.
+  // La création des identifiants depuis le site est désactivée : sinon le premier visiteur
+  // de /admin pourrait devenir administrateur. Ils se règlent avec ADMIN_EMAIL + ADMIN_PASSWORD.
   app.post('/api/admin/claim', (_req, res) => {
     res.status(403).json({
       error:
-        'La création du mot de passe depuis le site est désactivée. Définissez ADMIN_PASSWORD sur le serveur.',
+        'La création des identifiants depuis le site est désactivée. Définissez ADMIN_EMAIL et ADMIN_PASSWORD sur le serveur.',
     });
   });
 
-  app.post('/api/admin/login', (req, res) => {
-    const ip = req.ip ?? 'inconnu';
+  const tooManyAttempts = (ip: string, res: Response): boolean => {
     const waitMs = loginBlockedFor(ip);
     if (waitMs > 0) {
       res.status(429).json({
         error: `Trop d’essais. Réessayez dans ${Math.ceil(waitMs / 60000)} minute(s).`,
       });
-      return;
+      return true;
     }
-    const password =
-      typeof (req.body as Record<string, unknown>)?.password === 'string'
-        ? String((req.body as Record<string, unknown>).password)
-        : '';
-    if (!password) {
-      res.status(400).json({ error: 'Mot de passe requis.' });
-      return;
-    }
+    return false;
+  };
 
-    if (activeCredentialSource() === 'none') {
+  app.post('/api/admin/login', (req, res) => {
+    const ip = req.ip ?? 'inconnu';
+    if (tooManyAttempts(ip, res)) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const email = normalizeEmail(body.email);
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!email || !password) {
+      res.status(400).json({ error: 'Email et mot de passe requis.' });
+      return;
+    }
+    if (activeCredentialSource() === 'none' || !activeAdminEmail()) {
       res.status(403).json({
-        error: 'Aucun mot de passe administrateur configuré. Définissez ADMIN_PASSWORD sur le serveur.',
+        error:
+          'Aucun identifiant administrateur configuré. Définissez ADMIN_EMAIL et ADMIN_PASSWORD sur le serveur.',
       });
       return;
     }
-    if (!checkAdminPassword(password)) {
+    if (!checkAdminLogin(email, password)) {
       recordLoginFailure(ip);
-      res.status(401).json({ error: 'Mot de passe incorrect.' });
+      res.status(401).json({ error: 'Email ou mot de passe incorrect.' });
       return;
     }
     loginFailures.delete(ip);
     res.json(signSessionToken());
   });
 
-  // Changer le mot de passe depuis le tableau de bord (session admin + mot de passe actuel).
-  app.post('/api/admin/password', requireAdmin, (req, res) => {
+  // Email actuel, pour pré-remplir le formulaire du tableau de bord.
+  app.get('/api/admin/account', requireAdmin, (_req, res) => {
+    res.json({ email: activeAdminEmail() });
+  });
+
+  // Changer l'email et/ou le mot de passe depuis le tableau de bord
+  // (session admin + mot de passe actuel). Nouveau mot de passe vide = on garde l'actuel.
+  const updateCredentials = (req: Request, res: Response) => {
     const ip = req.ip ?? 'inconnu';
-    const waitMs = loginBlockedFor(ip);
-    if (waitMs > 0) {
-      res.status(429).json({
-        error: `Trop d’essais. Réessayez dans ${Math.ceil(waitMs / 60000)} minute(s).`,
-      });
-      return;
-    }
-    const body = req.body as Record<string, unknown>;
+    if (tooManyAttempts(ip, res)) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
     const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+    const newEmail = body.newEmail === undefined ? activeAdminEmail() : normalizeEmail(body.newEmail);
     const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+
     if (!checkAdminPassword(currentPassword)) {
       recordLoginFailure(ip);
       res.status(401).json({ error: 'Le mot de passe actuel est incorrect.' });
       return;
     }
-    if (newPassword.length < 10 || newPassword.length > 128) {
+    if (!EMAIL_RE.test(newEmail)) {
+      res.status(400).json({ error: 'Adresse email invalide.' });
+      return;
+    }
+    if (newPassword && (newPassword.length < 10 || newPassword.length > 128)) {
       res.status(400).json({
         error: 'Le nouveau mot de passe doit contenir entre 10 et 128 caractères.',
       });
       return;
     }
-    if (newPassword === currentPassword) {
+    if (newPassword && newPassword === currentPassword) {
       res.status(400).json({ error: 'Le nouveau mot de passe doit être différent de l’actuel.' });
       return;
     }
-    saveAdminPassword(newPassword);
+    if (!newPassword && newEmail === activeAdminEmail()) {
+      res.status(400).json({ error: 'Aucun changement : modifiez l’email ou le mot de passe.' });
+      return;
+    }
+    saveAdminCredentials(newEmail, newPassword || currentPassword);
     // Les autres sessions sont déconnectées ; on renvoie une nouvelle session pour celle-ci.
-    res.json(signSessionToken());
-  });
+    res.json({ ...signSessionToken(), email: newEmail });
+  };
+  app.post('/api/admin/credentials', requireAdmin, updateCredentials);
+  app.post('/api/admin/password', requireAdmin, updateCredentials);
 
   // Protected Admin Routes
   app.get('/api/admin/dashboard', requireAdmin, (_req, res) => {

@@ -132,12 +132,15 @@ db.exec(`
   );
 `);
 
-// Ajout pour le changement de mot de passe : empreinte de ADMIN_PASSWORD (voir server.ts).
+// Colonnes ajoutées pour les identifiants admin modifiables (voir server.ts).
 const adminCredentialColumns = db.prepare('PRAGMA table_info(admin_credentials)').all() as {
   name: string;
 }[];
 if (!adminCredentialColumns.some((c) => c.name === 'env_fingerprint')) {
   db.exec("ALTER TABLE admin_credentials ADD COLUMN env_fingerprint TEXT NOT NULL DEFAULT ''");
+}
+if (!adminCredentialColumns.some((c) => c.name === 'email')) {
+  db.exec("ALTER TABLE admin_credentials ADD COLUMN email TEXT NOT NULL DEFAULT ''");
 }
 
 const DEFAULT_SETTINGS: SiteSettings = {
