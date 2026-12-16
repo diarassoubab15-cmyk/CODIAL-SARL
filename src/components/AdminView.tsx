@@ -94,6 +94,7 @@ export const AdminView: React.FC<AdminViewProps> = ({ onStorefrontRefresh }) => 
     configuredViaEnv: boolean;
     hasClaimedPassword: boolean;
   } | null>(null);
+  const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
@@ -195,13 +196,14 @@ export const AdminView: React.FC<AdminViewProps> = ({ onStorefrontRefresh }) => 
       const res = await fetch(`/api/admin/${mode}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: passwordInput }),
+        body: JSON.stringify({ email: emailInput, password: passwordInput }),
       });
       const data = (await res.json()) as { token?: string; error?: string };
       if (!res.ok || !data.token) {
         setAuthError(data.error ?? 'Échec de l’authentification.');
       } else {
         setToken(data.token);
+        setEmailInput('');
         setPasswordInput('');
         setConfirmPasswordInput('');
       }
@@ -507,8 +509,9 @@ export const AdminView: React.FC<AdminViewProps> = ({ onStorefrontRefresh }) => 
 
           {needsInitialSetup ? (
             <p className="text-sm text-slate-700 dark:text-slate-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg px-4 py-3">
-              L’administration n’est pas encore activée. Le propriétaire du site doit définir le
-              mot de passe <code className="font-mono">ADMIN_PASSWORD</code> dans les réglages de
+              L’administration n’est pas encore activée. Le propriétaire du site doit définir{' '}
+              <code className="font-mono">ADMIN_EMAIL</code> et{' '}
+              <code className="font-mono">ADMIN_PASSWORD</code> dans les réglages de
               l’hébergement, puis redémarrer le site.
             </p>
           ) : (
@@ -518,12 +521,25 @@ export const AdminView: React.FC<AdminViewProps> = ({ onStorefrontRefresh }) => 
           >
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                {needsInitialSetup ? 'Nouveau mot de passe (min. 8 caractères)' : 'Mot de passe'}
+                Email
+              </label>
+              <input
+                type="email"
+                required
+                autoComplete="username"
+                value={emailInput}
+                onChange={(e) => setEmailInput(e.target.value)}
+                className="w-full px-3.5 py-2.5 text-sm bg-white dark:bg-[#061022] text-[#0B1B36] dark:text-white border border-slate-200 dark:border-[#1E3A66] rounded-lg focus:outline-none focus:border-[#C89D48]"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Mot de passe
               </label>
               <input
                 type="password"
                 required
-                minLength={needsInitialSetup ? 8 : 1}
+                autoComplete="current-password"
                 value={passwordInput}
                 onChange={(e) => setPasswordInput(e.target.value)}
                 className="w-full px-3.5 py-2.5 text-sm bg-white dark:bg-[#061022] text-[#0B1B36] dark:text-white border border-slate-200 dark:border-[#1E3A66] rounded-lg focus:outline-none focus:border-[#C89D48]"
@@ -1747,17 +1763,29 @@ export const AdminView: React.FC<AdminViewProps> = ({ onStorefrontRefresh }) => 
 const inputClass =
   'w-full px-3 py-2 text-sm bg-white dark:bg-[#061022] text-[#0B1B36] dark:text-white border border-slate-200 dark:border-[#1E3A66] rounded-lg focus:outline-none focus:border-[#C89D48]';
 
-/** Formulaire « Changer le mot de passe » de l'onglet Paramètres. */
+/** Formulaire « Identifiants de connexion » de l'onglet Paramètres : email et mot de passe. */
 const PasswordChangeCard: React.FC<{
   token: string;
   onNewToken: (token: string) => void;
   onDone: (message: string) => void;
 }> = ({ token, onNewToken, onDone }) => {
+  const [email, setEmail] = useState('');
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [confirm, setConfirm] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    void fetch('/api/admin/account', { headers: { Authorization: `Bearer ${token}` } })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { email?: string } | null) => {
+        if (data?.email) setEmail((prev) => prev || data.email!);
+      })
+      .catch(() => undefined);
+    // On ne recharge qu'au montage : un nouveau jeton après enregistrement ne doit pas écraser la saisie.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1768,21 +1796,22 @@ const PasswordChangeCard: React.FC<{
     }
     setSaving(true);
     try {
-      const res = await fetch('/api/admin/password', {
+      const res = await fetch('/api/admin/credentials', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ currentPassword: current, newPassword: next }),
+        body: JSON.stringify({ currentPassword: current, newEmail: email, newPassword: next }),
       });
-      const data = (await res.json()) as { token?: string; error?: string };
+      const data = (await res.json()) as { token?: string; email?: string; error?: string };
       if (!res.ok || !data.token) {
-        setError(data.error ?? 'Impossible de changer le mot de passe.');
+        setError(data.error ?? 'Impossible d’enregistrer les identifiants.');
         return;
       }
       onNewToken(data.token);
+      if (data.email) setEmail(data.email);
       setCurrent('');
       setNext('');
       setConfirm('');
-      onDone('Mot de passe changé. Les autres appareils connectés ont été déconnectés.');
+      onDone('Identifiants enregistrés. Les autres appareils connectés ont été déconnectés.');
     } catch {
       setError('Erreur réseau. Réessayez.');
     } finally {
@@ -1796,31 +1825,31 @@ const PasswordChangeCard: React.FC<{
       className="mt-6 bg-white dark:bg-[#0D1D3A] border border-slate-200 dark:border-[#1E3A66] rounded-xl p-6 sm:p-8 space-y-4 max-w-xl"
     >
       <h2 className="font-display text-2xl font-semibold text-[#0B1B36] dark:text-white">
-        Changer le mot de passe administrateur
+        Identifiants de connexion
       </h2>
       <p className="text-sm text-slate-600 dark:text-slate-300">
-        Au moins 10 caractères. Mélangez lettres, chiffres et symboles.
+        Changez l’email et/ou le mot de passe qui donnent accès au tableau de bord. Laissez le
+        nouveau mot de passe vide pour garder l’actuel.
       </p>
       <div>
         <label className="block text-xs text-slate-600 dark:text-slate-300 mb-1">
-          Mot de passe actuel
+          Email de connexion
         </label>
         <input
-          type="password"
+          type="email"
           required
-          autoComplete="current-password"
-          value={current}
-          onChange={(e) => setCurrent(e.target.value)}
+          autoComplete="username"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
           className={inputClass}
         />
       </div>
       <div>
         <label className="block text-xs text-slate-600 dark:text-slate-300 mb-1">
-          Nouveau mot de passe
+          Nouveau mot de passe (au moins 10 caractères)
         </label>
         <input
           type="password"
-          required
           minLength={10}
           autoComplete="new-password"
           value={next}
@@ -1834,11 +1863,23 @@ const PasswordChangeCard: React.FC<{
         </label>
         <input
           type="password"
-          required
           minLength={10}
           autoComplete="new-password"
           value={confirm}
           onChange={(e) => setConfirm(e.target.value)}
+          className={inputClass}
+        />
+      </div>
+      <div className="pt-2 border-t border-slate-100 dark:border-[#1E3A66]">
+        <label className="block text-xs text-slate-600 dark:text-slate-300 mb-1 mt-2">
+          Mot de passe actuel (obligatoire pour valider)
+        </label>
+        <input
+          type="password"
+          required
+          autoComplete="current-password"
+          value={current}
+          onChange={(e) => setCurrent(e.target.value)}
           className={inputClass}
         />
       </div>
@@ -1853,7 +1894,7 @@ const PasswordChangeCard: React.FC<{
         style={{ backgroundColor: 'var(--codial-primary)' }}
         className="px-6 py-3 rounded-lg text-white dark:text-[#061022] text-sm font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
       >
-        {saving ? 'Enregistrement...' : 'Changer le mot de passe'}
+        {saving ? 'Enregistrement...' : 'Enregistrer les identifiants'}
       </button>
     </form>
   );
