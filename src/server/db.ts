@@ -132,6 +132,14 @@ db.exec(`
   );
 `);
 
+// Ajout pour le changement de mot de passe : empreinte de ADMIN_PASSWORD (voir server.ts).
+const adminCredentialColumns = db.prepare('PRAGMA table_info(admin_credentials)').all() as {
+  name: string;
+}[];
+if (!adminCredentialColumns.some((c) => c.name === 'env_fingerprint')) {
+  db.exec("ALTER TABLE admin_credentials ADD COLUMN env_fingerprint TEXT NOT NULL DEFAULT ''");
+}
+
 const DEFAULT_SETTINGS: SiteSettings = {
   companyName: 'CODIAL SARL',
   slogan: 'Construire, Rénover, Embellir',
