@@ -150,17 +150,6 @@ export const Navbar: React.FC<NavbarProps> = ({
             />
           </div>
 
-          <button
-            type="button"
-            onClick={() => handleNav('admin')}
-            className={`w-full text-left px-3 py-3 rounded-lg text-sm font-medium transition-colors cursor-pointer border-t border-slate-100 dark:border-[#1E3A66] mt-2 pt-3 ${
-              currentPage === 'admin'
-                ? 'bg-[#0B1B36] dark:bg-[#C89D48] text-white dark:text-[#061022]'
-                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#13294E]'
-            }`}
-          >
-            Espace Administrateur
-          </button>
         </div>
       )}
     </header>

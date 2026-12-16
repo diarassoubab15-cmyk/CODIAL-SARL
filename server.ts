@@ -117,8 +117,35 @@ function timingSafePasswordMatch(input: string, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
+// Limite les essais de mot de passe : 5 échecs par adresse IP toutes les 15 minutes.
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILURES = 5;
+const loginFailures = new Map<string, { count: number; firstAt: number }>();
+
+function loginBlockedFor(ip: string): number {
+  const entry = loginFailures.get(ip);
+  if (!entry) return 0;
+  const elapsed = Date.now() - entry.firstAt;
+  if (elapsed > LOGIN_WINDOW_MS) {
+    loginFailures.delete(ip);
+    return 0;
+  }
+  return entry.count >= LOGIN_MAX_FAILURES ? LOGIN_WINDOW_MS - elapsed : 0;
+}
+
+function recordLoginFailure(ip: string): void {
+  const entry = loginFailures.get(ip);
+  if (!entry || Date.now() - entry.firstAt > LOGIN_WINDOW_MS) {
+    loginFailures.set(ip, { count: 1, firstAt: Date.now() });
+  } else {
+    entry.count += 1;
+  }
+}
+
 async function startServer() {
   const app = express();
+  // Le site est servi derrière un seul proxy (hébergeur) : on lit l'IP réelle du visiteur.
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '10mb' }));
 
   app.use((_req, res, next) => {
@@ -309,47 +336,24 @@ async function startServer() {
     });
   });
 
-  app.post('/api/admin/claim', (req, res) => {
-    const envPassword = (process.env.ADMIN_PASSWORD ?? '').trim();
-    if (envPassword.length > 0) {
-      res.status(403).json({
-        error: 'Un mot de passe administrateur est déjà configuré sur le serveur.',
-      });
-      return;
-    }
-    const existing = db
-      .prepare('SELECT id FROM admin_credentials WHERE id = 1')
-      .get() as { id: number } | undefined;
-    if (existing) {
-      res.status(409).json({
-        error: 'L’accès administrateur a déjà été configuré. Veuillez vous connecter.',
-      });
-      return;
-    }
-
-    const password =
-      typeof (req.body as Record<string, unknown>)?.password === 'string'
-        ? String((req.body as Record<string, unknown>).password)
-        : '';
-    if (password.length < 8 || password.length > 128) {
-      res.status(400).json({
-        error: 'Le mot de passe doit contenir entre 8 et 128 caractères.',
-      });
-      return;
-    }
-
-    const salt = crypto.randomBytes(16).toString('hex');
-    const hash = crypto.scryptSync(password, salt, 64).toString('hex');
-    const now = new Date().toISOString();
-    db.prepare(
-      'INSERT INTO admin_credentials (id, password_hash, salt, updated_at) VALUES (1, ?, ?, ?)'
-    ).run(hash, salt, now);
-
-    const session = signSessionToken();
-    res.status(201).json(session);
+  // La création du mot de passe depuis le site est désactivée : sinon le premier visiteur
+  // de /admin pourrait devenir administrateur. Le mot de passe se règle avec ADMIN_PASSWORD.
+  app.post('/api/admin/claim', (_req, res) => {
+    res.status(403).json({
+      error:
+        'La création du mot de passe depuis le site est désactivée. Définissez ADMIN_PASSWORD sur le serveur.',
+    });
   });
 
   app.post('/api/admin/login', (req, res) => {
+    const ip = req.ip ?? 'inconnu';
+    const waitMs = loginBlockedFor(ip);
+    if (waitMs > 0) {
+      res.status(429).json({
+        error: `Trop d’essais. Réessayez dans ${Math.ceil(waitMs / 60000)} minute(s).`,
+      });
+      return;
+    }
     const password =
       typeof (req.body as Record<string, unknown>)?.password === 'string'
         ? String((req.body as Record<string, unknown>).password)
@@ -362,6 +366,7 @@ async function startServer() {
     const envPassword = (process.env.ADMIN_PASSWORD ?? '').trim();
     if (envPassword.length > 0) {
       if (!timingSafePasswordMatch(password, envPassword)) {
+        recordLoginFailure(ip);
         res.status(401).json({ error: 'Mot de passe incorrect.' });
         return;
       }
@@ -375,7 +380,7 @@ async function startServer() {
 
     if (!row) {
       res.status(403).json({
-        error: 'Aucun mot de passe administrateur configuré. Créez le mot de passe initial.',
+        error: 'Aucun mot de passe administrateur configuré. Définissez ADMIN_PASSWORD sur le serveur.',
       });
       return;
     }
@@ -383,6 +388,7 @@ async function startServer() {
     const derived = crypto.scryptSync(password, row.salt, 64);
     const stored = Buffer.from(row.password_hash, 'hex');
     if (derived.length !== stored.length || !crypto.timingSafeEqual(derived, stored)) {
+      recordLoginFailure(ip);
       res.status(401).json({ error: 'Mot de passe incorrect.' });
       return;
     }

@@ -500,13 +500,20 @@ export const AdminView: React.FC<AdminViewProps> = ({ onStorefrontRefresh }) => 
             </h1>
             <p className="text-sm text-slate-600 dark:text-slate-300">
               {needsInitialSetup
-                ? 'Définissez le mot de passe initial pour sécuriser l’administration CODIAL SARL.'
+                ? 'Accès réservé à l’administrateur de CODIAL SARL.'
                 : 'Connectez-vous pour gérer les produits, prix, photos, commandes et devis.'}
             </p>
           </div>
 
+          {needsInitialSetup ? (
+            <p className="text-sm text-slate-700 dark:text-slate-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg px-4 py-3">
+              L’administration n’est pas encore activée. Le propriétaire du site doit définir le
+              mot de passe <code className="font-mono">ADMIN_PASSWORD</code> dans les réglages de
+              l’hébergement, puis redémarrer le site.
+            </p>
+          ) : (
           <form
-            onSubmit={(e) => handleAuthSubmit(e, needsInitialSetup ? 'claim' : 'login')}
+            onSubmit={(e) => handleAuthSubmit(e, 'login')}
             className="space-y-4"
           >
             <div>
@@ -558,6 +565,7 @@ export const AdminView: React.FC<AdminViewProps> = ({ onStorefrontRefresh }) => 
                   : 'Se connecter'}
             </button>
           </form>
+          )}
         </div>
       </div>
     );
