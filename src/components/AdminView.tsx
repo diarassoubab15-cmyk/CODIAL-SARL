@@ -1730,8 +1730,131 @@ export const AdminView: React.FC<AdminViewProps> = ({ onStorefrontRefresh }) => 
               </button>
             </form>
           )}
+
+          {tab === 'parametres' && (
+            <PasswordChangeCard
+              token={token}
+              onNewToken={setToken}
+              onDone={(text) => showToast('ok', text)}
+            />
+          )}
         </>
       )}
     </div>
+  );
+};
+
+const inputClass =
+  'w-full px-3 py-2 text-sm bg-white dark:bg-[#061022] text-[#0B1B36] dark:text-white border border-slate-200 dark:border-[#1E3A66] rounded-lg focus:outline-none focus:border-[#C89D48]';
+
+/** Formulaire « Changer le mot de passe » de l'onglet Paramètres. */
+const PasswordChangeCard: React.FC<{
+  token: string;
+  onNewToken: (token: string) => void;
+  onDone: (message: string) => void;
+}> = ({ token, onNewToken, onDone }) => {
+  const [current, setCurrent] = useState('');
+  const [next, setNext] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    if (next !== confirm) {
+      setError('Les deux nouveaux mots de passe ne correspondent pas.');
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await fetch('/api/admin/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ currentPassword: current, newPassword: next }),
+      });
+      const data = (await res.json()) as { token?: string; error?: string };
+      if (!res.ok || !data.token) {
+        setError(data.error ?? 'Impossible de changer le mot de passe.');
+        return;
+      }
+      onNewToken(data.token);
+      setCurrent('');
+      setNext('');
+      setConfirm('');
+      onDone('Mot de passe changé. Les autres appareils connectés ont été déconnectés.');
+    } catch {
+      setError('Erreur réseau. Réessayez.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <form
+      onSubmit={handleSubmit}
+      className="mt-6 bg-white dark:bg-[#0D1D3A] border border-slate-200 dark:border-[#1E3A66] rounded-xl p-6 sm:p-8 space-y-4 max-w-xl"
+    >
+      <h2 className="font-display text-2xl font-semibold text-[#0B1B36] dark:text-white">
+        Changer le mot de passe administrateur
+      </h2>
+      <p className="text-sm text-slate-600 dark:text-slate-300">
+        Au moins 10 caractères. Mélangez lettres, chiffres et symboles.
+      </p>
+      <div>
+        <label className="block text-xs text-slate-600 dark:text-slate-300 mb-1">
+          Mot de passe actuel
+        </label>
+        <input
+          type="password"
+          required
+          autoComplete="current-password"
+          value={current}
+          onChange={(e) => setCurrent(e.target.value)}
+          className={inputClass}
+        />
+      </div>
+      <div>
+        <label className="block text-xs text-slate-600 dark:text-slate-300 mb-1">
+          Nouveau mot de passe
+        </label>
+        <input
+          type="password"
+          required
+          minLength={10}
+          autoComplete="new-password"
+          value={next}
+          onChange={(e) => setNext(e.target.value)}
+          className={inputClass}
+        />
+      </div>
+      <div>
+        <label className="block text-xs text-slate-600 dark:text-slate-300 mb-1">
+          Confirmer le nouveau mot de passe
+        </label>
+        <input
+          type="password"
+          required
+          minLength={10}
+          autoComplete="new-password"
+          value={confirm}
+          onChange={(e) => setConfirm(e.target.value)}
+          className={inputClass}
+        />
+      </div>
+      {error && (
+        <p className="text-xs font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 rounded-lg px-3 py-2">
+          {error}
+        </p>
+      )}
+      <button
+        type="submit"
+        disabled={saving}
+        style={{ backgroundColor: 'var(--codial-primary)' }}
+        className="px-6 py-3 rounded-lg text-white dark:text-[#061022] text-sm font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+      >
+        {saving ? 'Enregistrement...' : 'Changer le mot de passe'}
+      </button>
+    </form>
   );
 };
